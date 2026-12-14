@@ -1,136 +1,89 @@
-import time
-from datetime import datetime, timezone
 import requests
-import pandas as pd
 import streamlit as st
-from streamlit_autorefresh import st_autorefresh
+from datetime import datetime, timezone
 
-st.set_page_config(page_title="ROBERTO CRYPTO AI", page_icon="📈", layout="wide")
+st.set_page_config(page_title="ROBERTO CRYPTO AI", page_icon="₿", layout="centered")
 
-BINANCE_KLINES = "https://api.binance.com/api/v3/klines"
-SYMBOLS = {"BTC": "BTCUSDT", "XRP": "XRPUSDT"}
+st.title("₿ ROBERTO CRYPTO AI")
+st.caption("BTC · DraftKings 5 Min · alertas Telegram · sin apuestas automáticas")
 
-@st.cache_data(ttl=8, show_spinner=False)
-def get_klines(symbol: str, interval: str = "1m", limit: int = 120):
-    r = requests.get(BINANCE_KLINES, params={"symbol": symbol, "interval": interval, "limit": limit}, timeout=10)
-    r.raise_for_status()
-    raw = r.json()
-    cols = ["open_time","open","high","low","close","volume","close_time","quote_volume",
-            "trades","taker_buy_base","taker_buy_quote","ignore"]
-    df = pd.DataFrame(raw, columns=cols)
-    for c in ["open","high","low","close","volume"]:
-        df[c] = pd.to_numeric(df[c], errors="coerce")
-    df["open_time"] = pd.to_datetime(df["open_time"], unit="ms", utc=True)
-    return df
+st.warning(
+    "La conexión automática con DraftKings aún no está disponible. Esta versión no usa Binance "
+    "como sustituto ni inventa señales. DraftKings indica que la liquidación se basa en el promedio "
+    "del precio durante los últimos 60 segundos del contrato."
+)
 
-def indicators(df):
-    c = df["close"]
-    ema9 = c.ewm(span=9, adjust=False).mean()
-    ema21 = c.ewm(span=21, adjust=False).mean()
-    delta = c.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
-    rs = gain / loss.replace(0, float("nan"))
-    rsi = 100 - (100 / (1 + rs))
-    vol_avg = df["volume"].rolling(20).mean()
-    return ema9, ema21, rsi, vol_avg
+def secret(name):
+    try:
+        return st.secrets.get(name, "")
+    except Exception:
+        return ""
 
-def analyze(df, target, seconds_left):
-    ema9, ema21, rsi, vol_avg = indicators(df)
-    last = df.iloc[-1]
-    price = float(last.close)
-    e9, e21 = float(ema9.iloc[-1]), float(ema21.iloc[-1])
-    rv = float(rsi.iloc[-1]) if pd.notna(rsi.iloc[-1]) else 50.0
-    vratio = float(last.volume / vol_avg.iloc[-1]) if pd.notna(vol_avg.iloc[-1]) and vol_avg.iloc[-1] else 1.0
-    ret1 = float((df.close.iloc[-1] / df.close.iloc[-2] - 1) * 100)
-    ret3 = float((df.close.iloc[-1] / df.close.iloc[-4] - 1) * 100) if len(df) >= 4 else 0.0
-    gap_pct = (price / target - 1) * 100 if target else 0.0
+bot_token = secret("TELEGRAM_BOT_TOKEN")
+chat_id = secret("TELEGRAM_CHAT_ID")
 
-    score = 0
-    score += 1 if e9 > e21 else -1
-    score += 1 if ret1 > 0 else (-1 if ret1 < 0 else 0)
-    score += 1 if ret3 > 0 else (-1 if ret3 < 0 else 0)
-    score += 1 if 52 <= rv <= 68 else (-1 if 32 <= rv <= 48 else 0)
-    score += 1 if vratio > 1.15 and ret1 > 0 else (-1 if vratio > 1.15 and ret1 < 0 else 0)
+def send_telegram(message):
+    if not bot_token or not chat_id:
+        raise RuntimeError("Configura TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID en los secretos privados del hosting.")
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    response = requests.post(url, json={"chat_id": chat_id, "text": message}, timeout=15)
+    response.raise_for_status()
+    result = response.json()
+    if not result.get("ok"):
+        raise RuntimeError("Telegram no confirmó el envío.")
 
-    # Conservative guardrails: this is a directional filter, not a calibrated probability.
-    direction = "WAIT"
-    reasons = []
-    if e9 > e21: reasons.append("EMA 9 por encima de EMA 21")
-    else: reasons.append("EMA 9 por debajo de EMA 21")
-    reasons.append(f"RSI(14): {rv:.1f}")
-    reasons.append(f"Volumen relativo: {vratio:.2f}x")
-    reasons.append(f"Retorno 1m: {ret1:+.3f}%")
-    reasons.append(f"Retorno 3m: {ret3:+.3f}%")
+st.subheader("Conexión de Telegram")
+if bot_token and chat_id:
+    st.success("Los dos secretos de Telegram están configurados.")
+else:
+    st.info(
+        "Telegram aún no está configurado. Añade TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID "
+        "en la sección privada de secretos de tu servicio de hosting. No los pongas en GitHub."
+    )
 
-    # Avoid late entries: DraftKings settlement uses a final 60-second average.
-    if seconds_left <= 60:
-        reasons.append("No abrir: quedan 60 segundos o menos y comienza/continúa la ventana de liquidación.")
-    elif abs(score) >= 3 and abs(gap_pct) <= 0.35:
-        direction = "UP" if score > 0 else "DOWN"
-    else:
-        reasons.append("Confluencia insuficiente o precio demasiado separado del objetivo.")
-
-    strength = min(95, 50 + abs(score) * 8)
-    return {"price": price, "ema9": e9, "ema21": e21, "rsi": rv, "vratio": vratio,
-            "ret1": ret1, "ret3": ret3, "gap_pct": gap_pct, "score": score,
-            "direction": direction, "strength": strength, "reasons": reasons}
-
-st.title("📈 ROBERTO CRYPTO AI")
-st.caption("BTC + XRP · contratos de 5 minutos · señales solamente · sin conexión ni ejecución de apuestas")
-
-with st.sidebar:
-    st.header("Configuración del contrato")
-    asset = st.selectbox("Moneda", ["BTC", "XRP"])
-    target = st.number_input("Precio objetivo de DraftKings", min_value=0.00000001,
-                             value=46000.0 if asset == "BTC" else 0.7760, format="%.8f")
-    minutes = st.number_input("Minutos restantes", min_value=0, max_value=5, value=3)
-    seconds = st.number_input("Segundos adicionales", min_value=0, max_value=59, value=0)
-    seconds_left = int(minutes * 60 + seconds)
-    st.info("Introduce manualmente el objetivo y el tiempo que muestra DraftKings. La app no lee la pantalla de DraftKings.")
-    refresh = st.selectbox("Actualizar cada", [5, 10, 15, 30], index=1)
-    st.caption("Fuente de referencia: velas públicas de Binance Spot. Puede diferir del precio/índice de liquidación de DraftKings.")
-
-st_autorefresh(interval=refresh * 1000, key="refresh")
-symbol = SYMBOLS[asset]
-
-try:
-    df = get_klines(symbol)
-    a = analyze(df, float(target), seconds_left)
-    left, right = st.columns([1, 1])
-    with left:
-        st.subheader(f"{asset} / USDT")
-        st.metric("Precio de referencia", f"${a['price']:,.8f}" if asset == "XRP" else f"${a['price']:,.2f}")
-        st.metric("Distancia al objetivo", f"{a['gap_pct']:+.4f}%")
-        st.line_chart(df.set_index("open_time")["close"].tail(60), height=220)
-    with right:
-        st.subheader("Señal actual")
-        if a["direction"] == "UP":
-            st.success("🟢 UP — sesgo alcista")
-        elif a["direction"] == "DOWN":
-            st.error("🔴 DOWN — sesgo bajista")
-        else:
-            st.warning("🟡 WAIT — no operar")
-        st.metric("Fuerza del filtro (NO es probabilidad)", f"{a['strength']} / 100")
-        st.metric("Puntuación técnica", f"{a['score']} / 5")
-        st.write("**Factores:**")
-        for reason in a["reasons"]:
-            st.write("• " + reason)
-
-    st.subheader("Indicadores")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("RSI 14", f"{a['rsi']:.1f}")
-    c2.metric("EMA 9", f"{a['ema9']:,.8f}")
-    c3.metric("EMA 21", f"{a['ema21']:,.8f}")
-    c4.metric("Volumen relativo", f"{a['vratio']:.2f}x")
-    st.caption(f"Última vela recibida: {df.open_time.iloc[-1].strftime('%Y-%m-%d %H:%M UTC')}")
-except Exception as e:
-    st.error("No se pudieron obtener datos de mercado. Comprueba la conexión y vuelve a intentar.")
-    st.caption(f"Detalle técnico: {e}")
+if st.button("Enviar mensaje de prueba a Telegram", disabled=not (bot_token and chat_id), use_container_width=True):
+    try:
+        send_telegram("₿ ROBERTO CRYPTO AI: conexión de Telegram comprobada. BTC 5 Min.")
+        st.success("Mensaje enviado.")
+    except Exception as exc:
+        st.error(f"No se pudo enviar: {exc}")
 
 st.divider()
-st.warning(
-    "Aviso: esta versión es experimental. No predice con certeza el resultado ni calcula una probabilidad real de ganar. "
-    "No uses la fuerza del filtro como porcentaje de éxito. Prueba primero en papel, registra al menos cientos de señales "
-    "y compara la fuente de Binance con el índice de liquidación real antes de considerar dinero real."
+st.subheader("Registro manual del contrato BTC")
+st.caption("Estos datos se registran para consulta. No producen una señal predictiva ni representan una conexión automática.")
+with st.form("contract_form"):
+    target = st.number_input("Objetivo mostrado por DraftKings (USD)", min_value=0.0, value=0.0, format="%.2f")
+    live = st.number_input("Precio en vivo mostrado por DraftKings (USD)", min_value=0.0, value=0.0, format="%.2f")
+    seconds_left = st.number_input("Segundos restantes", min_value=0, max_value=300, value=300)
+    saved = st.form_submit_button("Registrar datos")
+
+if saved:
+    st.session_state["contract"] = {
+        "target": target,
+        "live": live,
+        "seconds": int(seconds_left),
+        "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+    }
+
+contract = st.session_state.get("contract")
+if contract:
+    a, b = st.columns(2)
+    a.metric("Objetivo", f"${contract['target']:,.2f}")
+    b.metric("Precio en vivo", f"${contract['live']:,.2f}")
+    st.metric("Tiempo restante", f"{contract['seconds']} s")
+    st.caption(f"Registro: {contract['time']}")
+    st.warning("🟡 WAIT — sin feed autorizado y sin cálculo verificable del promedio de liquidación.")
+else:
+    st.warning("🟡 WAIT — todavía no hay datos registrados.")
+
+st.divider()
+st.subheader("Qué falta para activar señales reales")
+st.markdown(
+    "1. Acceso autorizado a datos de DraftKings para el contrato BTC: objetivo, precio, tiempo y pagos.\\n"
+    "2. Una serie de precios suficiente para estimar el promedio de los últimos 60 segundos.\\n"
+    "3. Pruebas históricas y validación antes de usar dinero real."
+)
+st.caption(
+    "La app no lee automáticamente DraftKings ni realiza apuestas. No muestra UP/DOWN ni probabilidades "
+    "hasta disponer de datos verificables. El botón de Telegram solo comprueba el envío."
 )
