@@ -2,3 +2,4 @@ streamlit>=1.33
 streamlit-autorefresh>=1.0.1
 pandas>=2.0
 requests>=2.31
+polymarket-us==2.4.1
